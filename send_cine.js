@@ -4,7 +4,6 @@ const geminiKey = process.env.GEMINI_API_KEY;
 if (!webhookUrl) throw new Error('Secret DISCORD_WEBHOOK_CINE manquant.');
 if (!geminiKey) throw new Error('Secret GEMINI_API_KEY manquant.');
 
-// Page officielle des sorties cinéma de la semaine en France
 const ALLOCINE_URL = 'https://www.allocine.fr/film/sorties-semaine/';
 
 async function recupererSortiesSemaine() {
@@ -22,7 +21,6 @@ async function recupererSortiesSemaine() {
   const html = await res.text();
   const films = [];
 
-  // 1. Extraction propre via les données structurées (JSON-LD) intégrées à la page
   const jsonLdMatches = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/gi) || [];
   for (const tag of jsonLdMatches) {
     try {
@@ -40,11 +38,10 @@ async function recupererSortiesSemaine() {
         }
       }
     } catch {
-      // On ignore les blocs JSON-LD non conformes
+      // Ignore les blocs JSON-LD non conformes
     }
   }
 
-  // 2. Fallback HTML si le JSON-LD est absent
   if (films.length === 0) {
     const regex = /<a[^>]+class="meta-title-link"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
     let match;
@@ -61,7 +58,6 @@ async function recupererSortiesSemaine() {
     }
   }
 
-  // Déduplication simple par titre
   const seen = new Set();
   return films.filter((f) => {
     const key = f.titre.toLowerCase();
@@ -111,3 +107,47 @@ async function formaterAvecGemini(films) {
   if (!rawText) throw new Error('Réponse Gemini vide.');
 
   return JSON.parse(rawText);
+}
+
+async function run() {
+  const films = await recupererSortiesSemaine();
+  if (films.length === 0) {
+    throw new Error('Aucun film extrait de la page Allociné (la structure HTML a peut-être changé).');
+  }
+
+  const selection = await formaterAvecGemini(films);
+
+  const fields = (selection.films || []).slice(0, 8).map((f) => ({
+    name: f.nom || 'Film',
+    value: `${f.details || 'Sortie de la semaine.'}${f.lien ? `\n[Voir la fiche](${f.lien})` : ''}`.slice(0, 1024),
+    inline: false
+  }));
+
+  const payload = {
+    username: 'Ciné Hebdo FR',
+    embeds: [
+      {
+        title: selection.titre || '🎬 Sorties cinéma de la semaine',
+        description: selection.intro || 'Les vraies sorties de la semaine en salles en France.',
+        color: 0xe67e22,
+        fields,
+        footer: { text: 'Source : Allociné • Sorties de la semaine' },
+        timestamp: new Date().toISOString()
+      }
+    ]
+  };
+
+  const res = await fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!res.ok) {
+    throw new Error(`Erreur Discord ${res.status}: ${await res.text()}`);
+  }
+
+  console.log('Récapitulatif des sorties de la semaine envoyé !');
+}
+
+run();
