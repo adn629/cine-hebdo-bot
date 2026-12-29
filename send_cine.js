@@ -4,65 +4,88 @@ const geminiKey = process.env.GEMINI_API_KEY;
 if (!webhookUrl) throw new Error('Secret DISCORD_WEBHOOK_CINE manquant.');
 if (!geminiKey) throw new Error('Secret GEMINI_API_KEY manquant.');
 
-// Flux RSS publics cinéma français (aucune clé API requise)
-const RSS_FEEDS = [
-  'https://www.premiere.fr/rss/cinema',
-  'https://www.ecranlarge.com/films/feed'
-];
+// Page officielle des sorties cinéma de la semaine en France
+const ALLOCINE_URL = 'https://www.allocine.fr/film/sorties-semaine/';
 
-// Extraction simple des titres, liens et descriptions depuis le XML du flux RSS
-function parseRssItems(xml, maxItems = 10) {
-  const items = [];
-  const blocks = xml.match(/<item[\s\S]*?<\/item>/gi) || [];
-
-  for (const block of blocks.slice(0, maxItems)) {
-    const titleMatch = block.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-    const linkMatch = block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i);
-    const descMatch = block.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i);
-
-    const title = (titleMatch?.[1] || '').replace(/<[^>]+>/g, '').trim();
-    const link = (linkMatch?.[1] || '').trim();
-    const desc = (descMatch?.[1] || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-
-    if (title) {
-      items.push({ title, link, desc: desc.slice(0, 220) });
+async function recupererSortiesSemaine() {
+  const res = await fetch(ALLOCINE_URL, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Accept-Language': 'fr-FR,fr;q=0.9'
     }
-  }
-  return items;
-}
+  });
 
-async function recupererActualitesCine() {
-  const allItems = [];
-  for (const feedUrl of RSS_FEEDS) {
+  if (!res.ok) {
+    throw new Error(`Impossible de lire Allociné (HTTP ${res.status}).`);
+  }
+
+  const html = await res.text();
+  const films = [];
+
+  // 1. Extraction propre via les données structurées (JSON-LD) intégrées à la page
+  const jsonLdMatches = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/gi) || [];
+  for (const tag of jsonLdMatches) {
     try {
-      const res = await fetch(feedUrl, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; CineHebdoBot/1.0)' }
-      });
-      if (res.ok) {
-        const xml = await res.text();
-        allItems.push(...parseRssItems(xml, 10));
+      const raw = tag.replace(/<\/?script[^>]*>/gi, '').trim();
+      const data = JSON.parse(raw);
+      const list = Array.isArray(data.itemListElement) ? data.itemListElement : [];
+      for (const el of list) {
+        const item = el.item || el;
+        if (item.name && item.url) {
+          films.push({
+            titre: String(item.name).trim(),
+            url: item.url.startsWith('http') ? item.url : `https://www.allocine.fr${item.url}`,
+            resume: item.description ? String(item.description).trim() : ''
+          });
+        }
       }
-    } catch (err) {
-      console.warn(`Flux ignoré (${feedUrl}) : ${err.message}`);
+    } catch {
+      // On ignore les blocs JSON-LD non conformes
     }
   }
-  return allItems;
+
+  // 2. Fallback HTML si le JSON-LD est absent
+  if (films.length === 0) {
+    const regex = /<a[^>]+class="meta-title-link"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let match;
+    while ((match = regex.exec(html)) !== null && films.length < 15) {
+      const href = match[1].trim();
+      const titre = match[2].replace(/<[^>]+>/g, '').trim();
+      if (titre) {
+        films.push({
+          titre,
+          url: href.startsWith('http') ? href : `https://www.allocine.fr${href}`,
+          resume: ''
+        });
+      }
+    }
+  }
+
+  // Déduplication simple par titre
+  const seen = new Set();
+  return films.filter((f) => {
+    const key = f.titre.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 12);
 }
 
-async function formaterAvecGemini(articles) {
-  const listeTexte = articles
-    .map((a, i) => `${i + 1}. ${a.title} | ${a.desc} | ${a.link}`)
+async function formaterAvecGemini(films) {
+  const liste = films
+    .map((f, i) => `${i + 1}. ${f.titre} | ${f.resume || 'Pas de résumé fourni'} | ${f.url}`)
     .join('\n');
 
   const prompt = [
-    'Tu es un rédacteur cinéma concis et fiable.',
-    'À partir UNIQUEMENT des articles RSS ci-dessous, sélectionne les 5 à 7 infos / sorties cinéma les plus intéressantes de la semaine en France.',
-    'Ne rien inventer qui ne soit pas dans la liste. Ignore les pubs ou hors-sujets.',
-    'Réponds UNIQUEMENT avec un objet JSON valide (sans markdown) avec ce format exact :',
-    '{"titre": "🎬 Sorties & Actus Cinéma de la semaine", "resume": "...", "films": [{"nom": "...", "details": "...", "lien": "..."}]}',
+    'Tu es un rédacteur cinéma français exigeant.',
+    'Voici la liste EXACTE des sorties cinéma de la semaine en France récupérée sur Allociné.',
+    'Sélectionne jusqu\'à 8 films les plus notables et rédige une fiche ultra claire.',
+    'Règles strictes : ne rien inventer, ne pas ajouter d\'autres films, garder exactement les liens fournis.',
+    'Réponds UNIQUEMENT en JSON valide (sans markdown) avec ce format :',
+    '{"titre": "🎬 Sorties cinéma de la semaine", "intro": "...", "films": [{"nom": "...", "details": "...", "lien": "..."}]}',
     '',
-    'Articles RSS :',
-    listeTexte
+    'Liste :',
+    liste
   ].join('\n');
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(geminiKey)}`;
@@ -74,7 +97,7 @@ async function formaterAvecGemini(articles) {
       contents: [{ parts: [{ text: prompt }] }],
       generationConfig: {
         responseMimeType: 'application/json',
-        temperature: 0.3
+        temperature: 0.2
       }
     })
   });
@@ -88,46 +111,3 @@ async function formaterAvecGemini(articles) {
   if (!rawText) throw new Error('Réponse Gemini vide.');
 
   return JSON.parse(rawText);
-}
-
-async function run() {
-  const articles = await recupererActualitesCine();
-  if (articles.length === 0) {
-    throw new Error('Aucun article RSS cinéma récupéré.');
-  }
-
-  const selection = await formaterAvecGemini(articles);
-
-  const fields = (selection.films || []).slice(0, 7).map((f) => ({
-    name: f.nom || 'Film / Actu',
-    value: `${f.details || ''}${f.lien ? `\n[Lire l'article](${f.lien})` : ''}`.slice(0, 1024),
-    inline: false
-  }));
-
-  const payload = {
-    username: 'Ciné Hebdo FR',
-    embeds: [
-      {
-        title: selection.titre || '🎬 Sorties & Actus Cinéma de la semaine',
-        description: selection.resume || 'Sélection hebdomadaire issue des flux cinéma français.',
-        color: 0xe67e22,
-        fields,
-        timestamp: new Date().toISOString()
-      }
-    ]
-  };
-
-  const res = await fetch(webhookUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-
-  if (!res.ok) {
-    throw new Error(`Erreur Discord ${res.status}: ${await res.text()}`);
-  }
-
-  console.log('Récapitulatif cinéma envoyé avec succès !');
-}
-
-run();
